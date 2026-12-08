@@ -1,4 +1,5 @@
 import os
+import hashlib
 import requests
 from datetime import datetime, timedelta, time as dtime
 from zoneinfo import ZoneInfo
@@ -14,6 +15,9 @@ MODELS = [
     "gemini-2.5-flash-lite",
     "gemini-2.5-flash",
 ]
+LEAD = timedelta(minutes=15)      # how long before an event the alert arrives
+HORIZON = timedelta(hours=24)     # how far ahead each run schedules alerts
+MAX_EVENTS = 40                   # safety cap per run
 MODE = os.environ.get("MODE", "reminder")  # "reminder", "briefing" or "preview"
 now = datetime.now(TZ)
 
@@ -49,6 +53,7 @@ def events_between(start, end):
                 end_time.astimezone(TZ),
                 str(e.get("SUMMARY", "Untitled")),
                 str(e.get("LOCATION", "")),
+                str(e.get("UID", "")),
             )
             key = (item[0], item[1], item[2])
             if key in seen:  # skip duplicates across calendars
@@ -58,13 +63,21 @@ def events_between(start, end):
     return sorted(out)
 
 
-def notify(title, body):
-    requests.post(
-        f"https://ntfy.sh/{os.environ['NTFY_TOPIC']}",
-        data=body.encode("utf-8"),
-        headers={"Title": title, "Priority": "high"},
-        timeout=30,
-    )
+def publish(title, body, delay_ts=None, seq=None):
+    payload = {
+        "topic": os.environ["NTFY_TOPIC"],
+        "title": title,
+        "message": body,
+        "priority": 4,
+    }
+    if delay_ts is not None:
+        payload["delay"] = str(int(delay_ts))
+    if seq:
+        payload["sequence_id"] = seq
+    r = requests.post("https://ntfy.sh/", json=payload, timeout=30)
+    if r.status_code != 200:
+        print("ntfy publish failed with status", r.status_code)
+    return r.status_code == 200
 
 
 def list_available_models(key):
@@ -108,14 +121,14 @@ def ask_gemini(event_text, when):
             print("Gemini worked with model:", model)
             return text
         except Exception as err:
-            print(f"Model {model} failed:", err)
+            print(f"Model {model} failed:", type(err).__name__)
     list_available_models(key)
     return ""
 
 
 def send_summary(title, evs, when):
     lines, warnings, detail = [], [], []
-    for i, (s, e, name, loc) in enumerate(evs):
+    for i, (s, e, name, loc, _uid) in enumerate(evs):
         lines.append(f"{s:%I:%M %p} {name}")
         detail.append(
             f"{s:%a %I:%M %p} to {e:%I:%M %p}: {name}" + (f" (at {loc})" if loc else "")
@@ -126,16 +139,28 @@ def send_summary(title, evs, when):
     insight = ask_gemini("\n".join(detail), when)
     if insight:
         body += "\n\n" + insight
-    notify(title, body)
+    publish(title, body)
 
 
 if MODE == "reminder":
-    # Events starting 15-30 minutes from now (the job runs every 15 minutes)
-    window_start = now + timedelta(minutes=15)
-    window_end = now + timedelta(minutes=30)
-    for s, e, title, loc in events_between(window_start, window_end):
-        if s >= window_start:
-            notify(f"Soon: {title}", f"{s:%I:%M %p}" + (f" @ {loc}" if loc else ""))
+    # Hand ntfy a timed alert for every event in the next 24 hours.
+    # Same event = same sequence ID, so later runs update instead of duplicating.
+    scheduled = skipped = 0
+    for s, e, title, loc, uid in events_between(now, now + HORIZON)[:MAX_EVENTS]:
+        deliver_at = s - LEAD
+        if deliver_at <= now + timedelta(seconds=30):
+            skipped += 1  # alert time already passed (or too close)
+            continue
+        raw_id = f"{uid}|{s.date().isoformat()}|{title}"
+        seq = "ev" + hashlib.sha1(raw_id.encode("utf-8")).hexdigest()[:20]
+        ok = publish(
+            f"Soon: {title}",
+            f"{s:%I:%M %p}" + (f" @ {loc}" if loc else ""),
+            delay_ts=deliver_at.timestamp(),
+            seq=seq,
+        )
+        scheduled += 1 if ok else 0
+    print(f"Scheduled {scheduled} alert(s); skipped {skipped} already-passed")
 
 elif MODE == "preview":
     # Everything between midnight tomorrow and midnight the day after
@@ -146,13 +171,13 @@ elif MODE == "preview":
     evs = events_between(start, end)
     label = f"Tomorrow, {tomorrow:%a %b %d}"
     if not evs:
-        notify(label, "Nothing scheduled.")
+        publish(label, "Nothing scheduled.")
     else:
         send_summary(label, evs, f"tomorrow ({tomorrow:%A})")
 
 else:
     evs = events_between(now, now + timedelta(hours=24))
     if not evs:
-        notify("Today's calendar", "Nothing scheduled.")
+        publish("Today's calendar", "Nothing scheduled.")
     else:
         send_summary("Today's calendar", evs, "the next 24 hours")
