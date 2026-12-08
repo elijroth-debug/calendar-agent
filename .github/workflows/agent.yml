@@ -2,19 +2,19 @@ name: calendar-agent
 
 on:
   schedule:
-    - cron: "*/15 * * * *"
-    - cron: "0 13 * * *"
-    - cron: "0 2 * * *"
+    - cron: "11 */3 * * *"
+    - cron: "7 14 * * *"
+    - cron: "7 3 * * *"
   workflow_dispatch:
     inputs:
       mode:
         description: "Which alert to send"
         type: choice
         options:
+          - reminder
           - briefing
           - preview
-          - reminder
-        default: briefing
+        default: reminder
 
 jobs:
   run:
@@ -31,4 +31,4 @@ jobs:
           ICS_URLS: ${{ secrets.ICS_URLS }}
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          MODE: ${{ github.event.inputs.mode || (github.event.schedule == '*/15 * * * *' && 'reminder') || (github.event.schedule == '0 2 * * *' && 'preview') || 'briefing' }}
+          MODE: ${{ github.event.inputs.mode || (github.event.schedule == '7 3 * * *' && 'preview') || (github.event.schedule == '7 14 * * *' && 'briefing') || 'reminder' }}
